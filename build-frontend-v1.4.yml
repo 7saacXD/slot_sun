@@ -1,0 +1,111 @@
+name: build-frontend-v1.4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Slot v1.4 H700 frontend
+    runs-on: ubuntu-24.04-arm
+    container: rust:1-bullseye
+
+    steps:
+      - name: Check out Roygravy Slot v1.4 source
+        uses: actions/checkout@v4
+        with:
+          repository: roygravy/slot
+          ref: slot-x-gravy-v1.4
+          path: source
+
+      - name: Install build dependencies
+        run: |
+          set -eu
+          sed -i '/bullseye-security/d' /etc/apt/sources.list
+          apt-get -o Acquire::Check-Valid-Until=false update
+          apt-get install -y --no-install-recommends cmake python3
+
+      - name: Apply SELECT + LEFT/RIGHT passthrough patch
+        working-directory: source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          
+          gesture = Path("crates/slot-input/src/gesture.rs")
+          text = gesture.read_text()
+          old = "        Btn::Up | Btn::Down | Btn::Left | Btn::Right => display_chord(b)?,"
+          new = (
+              "        // Keep SELECT + UP/DOWN brightness shortcuts, but pass "
+              "SELECT + LEFT/RIGHT through to the game.\n"
+              "        Btn::Up | Btn::Down => display_chord(b)?,\n"
+              "        Btn::Left | Btn::Right => return None,"
+          )
+          if text.count(old) != 1:
+              raise SystemExit("Could not find the expected v1.4 SELECT chord mapping exactly once.")
+          gesture.write_text(text.replace(old, new, 1))
+          
+          help_file = Path("crates/slot-ui/src/buttons_help.rs")
+          help_text = help_file.read_text()
+          help_row = '            ("SELECT + Left / Right", "Temperature"),\n'
+          if help_text.count(help_row) != 1:
+              raise SystemExit("Could not find the expected v1.4 shortcut help row exactly once.")
+          help_file.write_text(help_text.replace(help_row, "", 1))
+          
+          tests = Path("crates/slot-input/tests/gesture.rs")
+          test_text = tests.read_text()
+          pattern = r"(?ms)^#\[test\]\nfn select_chords_map_to_all_four_axes\(\) \{.*?^\}\n"
+          new_test = '''#[test]
+          fn select_chords_keep_brightness_and_pass_left_right_to_the_game() {
+              for (btn, want) in [
+                  (Btn::Up, BrightnessUp),
+                  (Btn::Down, BrightnessDown),
+              ] {
+                  let mut g = Gestures::new();
+                  g.feed(RawEvent::Down(Select), 0);
+                  assert_eq!(g.feed(RawEvent::Down(btn), 10), vec![want]);
+              }
+          
+              for btn in [Btn::Left, Btn::Right] {
+                  let mut g = Gestures::new();
+                  assert!(g.feed(Down(Select), 0).is_empty());
+                  assert_eq!(
+                      g.feed(Down(btn), 10),
+                      vec![GbaDown(Select), GbaDown(btn)]
+                  );
+                  assert_eq!(g.feed(Up(btn), 20), vec![GbaUp(btn)]);
+                  assert_eq!(g.feed(Up(Select), 30), vec![GbaUp(Select)]);
+              }
+          }
+          '''
+          test_text, count = re.subn(pattern, new_test, test_text)
+          if count != 1:
+              raise SystemExit("Could not find the expected v1.4 SELECT chord test exactly once.")
+          tests.write_text(test_text)
+          print("Patched v1.4 source and updated its input test.")
+          PY
+
+      - name: Build H700 frontend
+        working-directory: source
+        run: |
+          set -eu
+          cargo build --profile device --target-dir target-device \
+            -p slot -p slot-services --no-default-features --features slot/device
+
+      - name: Verify executable
+        working-directory: source
+        run: |
+          set -eu
+          file target-device/device/slot
+          file target-device/device/slot | grep -q aarch64
+          test -x target-device/device/slot
+
+      - name: Upload replacement frontend
+        uses: actions/upload-artifact@v4
+        with:
+          name: slot-x-gravy-v1.4-h700-frontend-only
+          path: source/target-device/device/slot
+          if-no-files-found: error
+          retention-days: 14
